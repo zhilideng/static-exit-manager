@@ -180,6 +180,20 @@ struct UpdateInfo: Decodable, Identifiable {
     var id: String { latest }
 }
 
+/// 手动检查更新的结果：已是最新或检查失败时弹窗告知，并可前往 GitHub 发布页。
+struct UpdateCheckResult: Identifiable {
+    let id = UUID()
+    let title: String
+    let detail: String
+}
+
+enum UpdateSource {
+    static let releasesPage = URL(string: "https://github.com/zhilideng/static-exit-manager/releases")!
+    static var currentVersion: String {
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
+    }
+}
+
 struct NodeDelay: Decodable {
     let status: String
     let delay_ms: Int?
@@ -250,6 +264,8 @@ struct ExitLocation: Decodable {
     private var activeProfileID = ""
     @Published var configuredServer = ""
     @Published var update: UpdateInfo?
+    @Published var checkingUpdate = false
+    @Published var updateCheckResult: UpdateCheckResult?
     @Published var configuredPort = 0
     @Published var exitIP = ""
     @Published var verifiedAt: Date?
@@ -455,15 +471,27 @@ struct ExitLocation: Decodable {
     }
 
     /// 启动时（后端限制为每 24 小时一次）或手动检查 GitHub 最新 Release；发现新版本时弹窗。
+    /// 手动检查不占用 busy 状态，其他操作进行中也可检查；结果始终以弹窗告知。
     func checkForUpdates(manual: Bool) {
+        if manual {
+            guard !checkingUpdate else { return }
+            checkingUpdate = true
+        }
         Task {
             let reply = await backendReply(["op": "check_update", "force": manual])
+            if manual { checkingUpdate = false }
             if reply["ok"] as? Bool == true, reply["available"] as? Bool == true, let info: UpdateInfo = decode(reply) {
                 update = info
-            } else if manual && !busy {
-                error = reply["ok"] as? Bool != true
-                message = error ? reply["error"] as? String ?? "检查更新失败。"
-                    : "已是最新版本 v\(reply["current"] as? String ?? "")。"
+            } else if manual {
+                if reply["ok"] as? Bool == true {
+                    let current = reply["current"] as? String ?? UpdateSource.currentVersion
+                    let latest = reply["latest"] as? String ?? current
+                    updateCheckResult = UpdateCheckResult(title: "已是最新版本",
+                        detail: "当前版本 v\(current)，GitHub 上的最新发布为 v\(latest)。")
+                } else {
+                    updateCheckResult = UpdateCheckResult(title: "检查更新失败",
+                        detail: reply["error"] as? String ?? "检查更新失败，请稍后重试。")
+                }
             }
         }
     }
@@ -1075,6 +1103,11 @@ struct ContentView: View {
                   primaryButton: .default(Text("立即更新")) { model.installUpdate(info) },
                   secondaryButton: .cancel(Text("稍后")))
         }
+        .alert(item: $model.updateCheckResult) { result in
+            Alert(title: Text(result.title), message: Text(result.detail),
+                  primaryButton: .default(Text("好")),
+                  secondaryButton: .default(Text("在 GitHub 查看")) { NSWorkspace.shared.open(UpdateSource.releasesPage) })
+        }
         .onChange(of: scenePhase) { _, phase in if phase == .active { model.refreshServiceStatus() } }
         .onChange(of: model.prewarmKey) { _, _ in model.prewarm() }
         .onChange(of: model.profiles.map { "\($0.id) \($0.name) \($0.server)" }) { _, _ in reconcileSelection() }
@@ -1267,8 +1300,14 @@ struct ContentView: View {
             Spacer()
             Button { model.load() } label: { Label("刷新", systemImage: "arrow.clockwise") }
                 .buttonStyle(PanelButtonStyle(kind: .secondary, height: 38)).disabled(model.busy)
+            Button { model.checkForUpdates(manual: true) } label: {
+                Label(model.checkingUpdate ? "检查中…" : "检查更新", systemImage: "arrow.down.circle")
+            }
+                .buttonStyle(PanelButtonStyle(kind: .secondary, height: 38)).disabled(model.checkingUpdate)
+                .help("当前版本 v\(UpdateSource.currentVersion)，从 GitHub Releases 检查新版本")
             Menu {
-                Button("检查更新…") { model.checkForUpdates(manual: true) }.disabled(model.busy)
+                Button(model.checkingUpdate ? "正在检查更新…" : "检查更新…") { model.checkForUpdates(manual: true) }.disabled(model.checkingUpdate)
+                Button("在 GitHub 查看发布记录") { NSWorkspace.shared.open(UpdateSource.releasesPage) }
                 if model.serviceReady {
                     Button("重新安装网络服务") { model.registerService() }.disabled(model.running || !model.stateKnown || model.busy)
                 }

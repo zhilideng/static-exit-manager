@@ -20,6 +20,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import unicodedata
@@ -637,7 +638,9 @@ PROXY_KEYS = {'name', 'type', 'server', 'port', 'ports', 'mport', 'username', 'p
               'up', 'down', 'auth-str', 'auth', 'obfs', 'obfs-password', 'congestion-controller',
               'udp-relay-mode', 'disable-sni', 'reduce-rtt', 'heartbeat-interval', 'hop-interval',
               'reality-opts', 'ech-opts', 'ws-opts', 'grpc-opts', 'http-opts', 'h2-opts',
-              'idle-session-check-interval', 'idle-session-timeout', 'min-idle-session'}
+              'idle-session-check-interval', 'idle-session-timeout', 'min-idle-session', 'ip-version'}
+# mihomo 通用字段 ip-version 只决定解析服务器地址时用 IPv4 还是 IPv6，不涉及外部程序或文件。
+IP_VERSIONS = {'dual', 'ipv4', 'ipv6', 'ipv4-prefer', 'ipv6-prefer'}
 NESTED_PROXY_KEYS = {
     'reality-opts': {'public-key', 'short-id'},
     'ech-opts': {'enable', 'config', 'query-server-name'},
@@ -656,6 +659,8 @@ def validate_proxy_fields(node):
     for key, allowed in NESTED_PROXY_KEYS.items():
         if key in node and (not isinstance(node[key], dict) or set(node[key]) - allowed):
             raise ValueError('订阅节点的传输选项不受支持。')
+    if 'ip-version' in node and node['ip-version'] not in IP_VERSIONS:
+        raise ValueError('订阅节点的 ip-version 取值不受支持。')
     if not isinstance(node.get('server'), str) or not node['server'] or any(ch in node['server'] for ch in '/@ \r\n\t'):
         raise ValueError('订阅节点服务器地址不合法。')
     try:
@@ -2047,6 +2052,19 @@ def fetch_subscription(url, usage_out=None, headers_only=False, metadata_out=Non
         if metadata_out is not None:
             metadata_out.update(metadata)
         return decoded
+    except urllib.error.HTTPError as error:
+        # 服务器已应答但拒绝提供订阅：说明状态码，不回显链接中的令牌。
+        code = error.code
+        error.close()
+        if code in (401, 403):
+            reason = '订阅服务器拒绝访问（HTTP %d），通常是订阅已失效、被重置，或服务商限制了当前网络出口的 IP/地区' % code
+        elif code == 404:
+            reason = '订阅服务器找不到该订阅（HTTP 404），请确认链接完整且未被重置'
+        elif code == 429:
+            reason = '订阅服务器请求过于频繁（HTTP 429），请稍后再试'
+        else:
+            reason = '订阅服务器返回错误（HTTP %d）' % code
+        raise RuntimeError(reason + '，原缓存保持不变。') from None
     except (OSError, UnicodeError):
         raise RuntimeError('订阅下载失败，原缓存保持不变。') from None
 
@@ -2449,6 +2467,7 @@ def restore():
 # 检查更新：读取 GitHub 最新 Release，下载 dmg 并按 Release 公布的 SHA-256 校验；替换应用由界面完成。
 UPDATE_REPO = 'zhilideng/static-exit-manager'
 UPDATE_API = f'https://api.github.com/repos/{UPDATE_REPO}/releases/latest'
+UPDATE_PAGE = f'https://github.com/{UPDATE_REPO}/releases'
 UPDATE_HOSTS = ('github.com', 'objects.githubusercontent.com', 'release-assets.githubusercontent.com')
 UPDATE_CHECK_SECONDS = 24 * 3600
 UPDATE_MAX_BYTES = 300 * 1024 * 1024
@@ -2483,6 +2502,15 @@ def check_update(force=False):
             with opener.open(request, timeout=15) as response:
                 release = json.loads(response.read(2 * 1024 * 1024))
             break
+        except urllib.error.HTTPError as error:
+            # GitHub 已应答：404 表示仓库尚无正式发布，403/429 多为匿名接口限流，重试无益。
+            code = error.code
+            error.close()
+            if code == 404:
+                raise RuntimeError('GitHub 上暂无正式发布版本。') from None
+            if code in (403, 429):
+                raise RuntimeError('GitHub 接口请求次数已达上限，请稍后再试，或在 GitHub 发布页手动查看。') from None
+            continue
         except (OSError, ValueError):
             continue
     if release is None:
@@ -2491,8 +2519,9 @@ def check_update(force=False):
     latest = str(release.get('tag_name', '')).lstrip('vV')
     asset = next((item for item in release.get('assets', [])
                   if re.fullmatch(r'StaticExitManager-[\d.]+-arm64\.dmg', str(item.get('name', '')))), None)
+    page = str(release.get('html_url', '')) or UPDATE_PAGE
     if not latest or version_tuple(latest) <= version_tuple(current) or asset is None:
-        return {'available': False, 'current': current, 'latest': latest or current}
+        return {'available': False, 'current': current, 'latest': latest or current, 'page': page}
     digest = str(asset.get('digest') or '')
     sha = digest.split(':', 1)[1] if digest.startswith('sha256:') else ''
     if not re.fullmatch(r'[0-9a-f]{64}', sha):
@@ -2502,7 +2531,7 @@ def check_update(force=False):
         raise RuntimeError('新版本缺少 SHA-256 校验值，已停止更新。')
     return {'available': True, 'current': current, 'latest': latest, 'notes': str(release.get('body', ''))[:4000],
             'url': str(asset.get('browser_download_url', '')), 'sha256': sha, 'size': int(asset.get('size') or 0),
-            'page': str(release.get('html_url', ''))}
+            'page': page}
 
 
 def download_update(url, sha256, version):

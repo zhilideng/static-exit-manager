@@ -553,6 +553,29 @@ class BackendTests(unittest.TestCase):
             source['proxies'][0]['port'] = port
             with self.assertRaises(ValueError): b.normalize_subscription(source)
 
+    def test_subscription_accepts_ip_version_values(self):
+        source = copy.deepcopy(self.source)
+        for value in ('dual', 'ipv4', 'ipv6', 'ipv4-prefer', 'ipv6-prefer'):
+            source['proxies'][0]['ip-version'] = value
+            self.assertEqual(b.normalize_subscription(source)['proxies'][0]['ip-version'], value)
+        source['proxies'][0]['ip-version'] = 'ipv5'
+        with self.assertRaises(ValueError): b.normalize_subscription(source)
+
+    def test_subscription_http_error_reports_status_without_token(self):
+        url = 'https://example.com/s?q=secret-token'
+        error = b.urllib.error.HTTPError(url, 403, 'Forbidden', {}, io.BytesIO(b''))
+        with patch('urllib.request.OpenerDirector.open', side_effect=error):
+            with self.assertRaises(RuntimeError) as caught: b.fetch_subscription(url)
+        self.assertIn('HTTP 403', str(caught.exception))
+        self.assertNotIn('secret-token', str(caught.exception))
+
+    def test_update_check_reports_missing_release_and_rate_limit(self):
+        for code, text in ((404, '暂无正式发布'), (403, '请求次数已达上限')):
+            error = b.urllib.error.HTTPError(b.UPDATE_API, code, 'x', {}, io.BytesIO(b''))
+            with patch('urllib.request.OpenerDirector.open', side_effect=error):
+                with self.assertRaises(RuntimeError) as caught: b.check_update(force=True)
+            self.assertIn(text, str(caught.exception))
+
     def test_generated_config_converts_cached_string_ports(self):
         source = copy.deepcopy(self.source)
         source['proxies'][0]['port'] = '601'

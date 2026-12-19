@@ -9,6 +9,7 @@ import fcntl
 import hashlib
 import ipaddress
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -56,6 +57,37 @@ EXIT_LOCATION_TTL = 7 * 24 * 60 * 60
 EXIT_LOCATION_MAX_AGE = 30 * 24 * 60 * 60
 EXIT_LOCATION_RETRY_SECONDS = 5 * 60
 EXIT_LOCATION_CACHE_LIMIT = 64
+# 2：改用 ipinfo.io 作为主数据源，丢弃按 ipwho.is 注册地址得到的旧缓存。
+EXIT_LOCATION_CACHE_VERSION = 2
+# 两个数据源坐标相距不超过此距离时视为同一地点，沿用 ipwho.is 的中文地名。
+EXIT_LOCATION_AGREE_KM = 150
+EXIT_LOCATION_SOURCES = ('ipinfo.io', 'ipwho.is')
+# ipinfo.io 只返回英文地名；常见地区与机房城市给出中文，其余保留英文。
+US_STATE_NAMES = {
+    'Alabama': '阿拉巴马州', 'Alaska': '阿拉斯加州', 'Arizona': '亚利桑那州', 'Arkansas': '阿肯色州',
+    'California': '加利福尼亚州', 'Colorado': '科罗拉多州', 'Connecticut': '康涅狄格州', 'Delaware': '特拉华州',
+    'District of Columbia': '哥伦比亚特区', 'Florida': '佛罗里达州', 'Georgia': '佐治亚州', 'Hawaii': '夏威夷州',
+    'Idaho': '爱达荷州', 'Illinois': '伊利诺伊州', 'Indiana': '印第安纳州', 'Iowa': '艾奥瓦州', 'Kansas': '堪萨斯州',
+    'Kentucky': '肯塔基州', 'Louisiana': '路易斯安那州', 'Maine': '缅因州', 'Maryland': '马里兰州',
+    'Massachusetts': '马萨诸塞州', 'Michigan': '密歇根州', 'Minnesota': '明尼苏达州', 'Mississippi': '密西西比州',
+    'Missouri': '密苏里州', 'Montana': '蒙大拿州', 'Nebraska': '内布拉斯加州', 'Nevada': '内华达州',
+    'New Hampshire': '新罕布什尔州', 'New Jersey': '新泽西州', 'New Mexico': '新墨西哥州', 'New York': '纽约州',
+    'North Carolina': '北卡罗来纳州', 'North Dakota': '北达科他州', 'Ohio': '俄亥俄州', 'Oklahoma': '俄克拉何马州',
+    'Oregon': '俄勒冈州', 'Pennsylvania': '宾夕法尼亚州', 'Rhode Island': '罗得岛州', 'South Carolina': '南卡罗来纳州',
+    'South Dakota': '南达科他州', 'Tennessee': '田纳西州', 'Texas': '得克萨斯州', 'Utah': '犹他州', 'Vermont': '佛蒙特州',
+    'Virginia': '弗吉尼亚州', 'Washington': '华盛顿州', 'West Virginia': '西弗吉尼亚州', 'Wisconsin': '威斯康星州',
+    'Wyoming': '怀俄明州',
+}
+CITY_NAMES = {
+    'Seattle': '西雅图', 'Portland': '波特兰', 'San Francisco': '旧金山', 'San Jose': '圣何塞',
+    'Santa Clara': '圣克拉拉', 'Los Angeles': '洛杉矶', 'San Diego': '圣地亚哥', 'Las Vegas': '拉斯维加斯',
+    'Phoenix': '凤凰城', 'Denver': '丹佛', 'Salt Lake City': '盐湖城', 'Dallas': '达拉斯', 'Houston': '休斯敦',
+    'Chicago': '芝加哥', 'Kansas City': '堪萨斯城', 'Atlanta': '亚特兰大', 'Miami': '迈阿密', 'Ashburn': '阿什本',
+    'Washington': '华盛顿', 'New York City': '纽约', 'Newark': '纽瓦克', 'Secaucus': '锡考克斯', 'Buffalo': '布法罗',
+    'Boston': '波士顿', 'Philadelphia': '费城', 'Tokyo': '东京', 'Osaka': '大阪', 'Seoul': '首尔', 'Singapore': '新加坡',
+    'Hong Kong': '香港', 'Taipei': '台北', 'London': '伦敦', 'Frankfurt am Main': '法兰克福', 'Frankfurt': '法兰克福',
+    'Amsterdam': '阿姆斯特丹', 'Paris': '巴黎', 'Sydney': '悉尼', 'Toronto': '多伦多', 'Vancouver': '温哥华',
+}
 RULES = [
     'DOMAIN,localhost,DIRECT', 'DOMAIN-SUFFIX,local,DIRECT', 'DOMAIN-SUFFIX,lan,DIRECT',
     'IP-CIDR,127.0.0.0/8,DIRECT,no-resolve', 'IP-CIDR,10.0.0.0/8,DIRECT,no-resolve',
@@ -124,7 +156,7 @@ def public_location_ip(value):
 
 def empty_exit_location(address):
     return {'ip': address, 'status': 'unavailable', 'country': '', 'country_code': '',
-            'region': '', 'city': '', 'source': 'ipwho.is', 'fetched_at': ''}
+            'region': '', 'city': '', 'source': '', 'fetched_at': ''}
 
 
 def location_fields(value, address):
@@ -144,10 +176,8 @@ def location_fields(value, address):
     return result
 
 
-def fetch_exit_location(address):
+def location_request(url):
     # 只发送已实测的公网 IP；固定 HTTPS 地址，不跟随跳转，不携带本机代理凭据。
-    url = ('https://ipwho.is/' + urllib.parse.quote(address, safe='') +
-           '?lang=zh-CN&fields=success,ip,country,country_code,region,city')
     response = subprocess.run(
         ['/usr/bin/curl', '-q', '--silent', '--show-error', '--fail',
          '--proxy', '', '--noproxy', '*', '--proto', '=https',
@@ -156,10 +186,75 @@ def fetch_exit_location(address):
     if response.returncode or len(response.stdout) > 16384:
         raise ValueError('归属地查询暂不可用。')
     value = json.loads(response.stdout)
-    if not isinstance(value, dict) or value.get('success') is not True:
+    if not isinstance(value, dict):
         raise ValueError('归属地查询暂不可用。')
-    fields = location_fields(value, address)
-    return {**empty_exit_location(address), **fields, 'status': 'ok', 'fetched_at': now()}
+    return value
+
+
+def location_coordinates(latitude, longitude):
+    try:
+        if isinstance(latitude, bool) or isinstance(longitude, bool):
+            return None
+        point = (float(latitude), float(longitude))
+    except (TypeError, ValueError):
+        return None
+    return point if -90 <= point[0] <= 90 and -180 <= point[1] <= 180 else None
+
+
+def distance_km(first, second):
+    lat1, lon1, lat2, lon2 = map(math.radians, (*first, *second))
+    value = math.sin((lat2 - lat1) / 2) ** 2 + math.cos(lat1) * math.cos(lat2) * math.sin((lon2 - lon1) / 2) ** 2
+    return 6371 * 2 * math.asin(min(1.0, math.sqrt(value)))
+
+
+def fetch_ipinfo_location(address):
+    # ipinfo.io 结合网络测量定位机房；ipwho.is 等常按 IP 段注册地址定位，托管 IP 易偏到注册公司所在城市。
+    value = location_request('https://ipinfo.io/' + urllib.parse.quote(address, safe='') + '/json')
+    if value.get('bogon') or not isinstance(value.get('loc', ''), str):
+        raise ValueError('归属地查询暂不可用。')
+    fields = location_fields({'ip': value.get('ip'), 'country': '', 'country_code': value.get('country', ''),
+                              'region': value.get('region', ''), 'city': value.get('city', '')}, address)
+    latitude, _, longitude = value.get('loc', '').partition(',')
+    return fields, location_coordinates(latitude, longitude)
+
+
+def fetch_ipwho_location(address):
+    value = location_request('https://ipwho.is/' + urllib.parse.quote(address, safe='') +
+                             '?lang=zh-CN&fields=success,ip,country,country_code,region,city,latitude,longitude')
+    if value.get('success') is not True:
+        raise ValueError('归属地查询暂不可用。')
+    return location_fields(value, address), location_coordinates(value.get('latitude'), value.get('longitude'))
+
+
+def fetch_exit_location(address):
+    """以 ipinfo.io 的位置为准；与 ipwho.is 位置一致时采用其中文地名，ipinfo.io 不可用时退回 ipwho.is。"""
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        primary_job = pool.submit(fetch_ipinfo_location, address)
+        fallback_job = pool.submit(fetch_ipwho_location, address)
+        results = []
+        for job in (primary_job, fallback_job):
+            try:
+                results.append(job.result())
+            except (OSError, ValueError, TypeError, subprocess.SubprocessError):
+                results.append(None)
+    primary, fallback = results
+    if primary is None and fallback is None:
+        raise ValueError('归属地查询暂不可用。')
+    if primary is None:
+        fields, source = fallback[0], 'ipwho.is'
+    else:
+        fields, point = primary
+        source = 'ipinfo.io'
+        same_place = (fallback is not None and point and fallback[1] and
+                      fallback[0]['country_code'] == fields['country_code'] and
+                      distance_km(point, fallback[1]) <= EXIT_LOCATION_AGREE_KM)
+        if same_place:
+            fields = fallback[0]
+        else:
+            country = fallback[0]['country'] if fallback and fallback[0]['country_code'] == fields['country_code'] else ''
+            region = US_STATE_NAMES.get(fields['region'], fields['region']) if fields['country_code'] == 'US' else fields['region']
+            fields = {**fields, 'country': country, 'region': region, 'city': CITY_NAMES.get(fields['city'], fields['city'])}
+    return {**empty_exit_location(address), **fields, 'source': source, 'status': 'ok', 'fetched_at': now()}
 
 
 def read_exit_locations():
@@ -169,7 +264,7 @@ def read_exit_locations():
             return {}
         value = read_json(path, {})
         entries = value.get('entries', {})
-        if value.get('version') != 1 or not isinstance(entries, dict) or len(entries) > EXIT_LOCATION_CACHE_LIMIT:
+        if value.get('version') != EXIT_LOCATION_CACHE_VERSION or not isinstance(entries, dict) or len(entries) > EXIT_LOCATION_CACHE_LIMIT:
             return {}
         return entries
     except (OSError, ValueError, TypeError, AttributeError):
@@ -190,7 +285,8 @@ def cached_exit_location(entry, address, timestamp):
         if 0 <= age <= EXIT_LOCATION_MAX_AGE:
             result.update(fields)
             result.update(status='ok' if age <= EXIT_LOCATION_TTL else 'stale',
-                          fetched_at=fetched.isoformat())
+                          fetched_at=fetched.isoformat(),
+                          source=location.get('source') if location.get('source') in EXIT_LOCATION_SOURCES else '')
     except (KeyError, ValueError, TypeError, OverflowError):
         pass
     return result
@@ -239,7 +335,7 @@ def exit_location(value):
                     continue
             cleaned = dict(sorted(cleaned.items(), key=lambda item: item[1]['attempted_at'])[-EXIT_LOCATION_CACHE_LIMIT:])
             try:
-                put_json(DATA / EXIT_LOCATION_CACHE_FILE, {'version': 1, 'entries': cleaned})
+                put_json(DATA / EXIT_LOCATION_CACHE_FILE, {'version': EXIT_LOCATION_CACHE_VERSION, 'entries': cleaned})
             except OSError:
                 pass
             return {'location': cached}

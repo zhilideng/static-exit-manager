@@ -35,7 +35,7 @@ class ExitLocationTests(unittest.TestCase):
                 'fetched_at': fetched.isoformat()}
 
     def cache(self, days=0, attempted=None):
-        b.put_json(self.data / b.EXIT_LOCATION_CACHE_FILE, {'version': 1, 'entries': {
+        b.put_json(self.data / b.EXIT_LOCATION_CACHE_FILE, {'version': b.EXIT_LOCATION_CACHE_VERSION, 'entries': {
             self.address: {'location': self.location(days),
                            'attempted_at': attempted if attempted is not None else time.time() - 3600}}})
 
@@ -121,19 +121,67 @@ class ExitLocationTests(unittest.TestCase):
         dispatch.assert_called_once_with({'op': 'start'})
         self.assertTrue(json.loads(stream.getvalue())['ok'])
 
+    def providers(self, ipinfo, ipwho):
+        """按请求地址分别返回 ipinfo.io 与 ipwho.is 的模拟响应；None 表示该服务失败。"""
+        def run(command, **_):
+            value = ipinfo if command[-1].startswith('https://ipinfo.io/') else ipwho
+            if value is None:
+                return subprocess.CompletedProcess(command, 22, b'', b'error')
+            return subprocess.CompletedProcess(command, 0, json.dumps(value).encode(), b'')
+        return patch.object(b.subprocess, 'run', side_effect=run)
+
+    def ipinfo(self, region='Oregon', city='Portland', loc='45.5234,-122.6762'):
+        return {'ip': self.address, 'city': city, 'region': region, 'country': 'US', 'loc': loc}
+
+    def ipwho(self, region='俄勒冈州', city='波特兰', latitude=45.52, longitude=-122.68):
+        return {**self.location(), 'success': True, 'region': region, 'city': city,
+                'latitude': latitude, 'longitude': longitude}
+
     def test_fixed_https_request_is_bounded_and_has_no_proxy_credentials(self):
-        response = {**self.location(), 'success': True}
-        with patch.object(b.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, json.dumps(response).encode(), b'')) as run:
+        with self.providers(self.ipinfo(), self.ipwho()) as run:
             result = b.fetch_exit_location(self.address)
-        command = run.call_args.args[0]
-        self.assertEqual(command[-1], 'https://ipwho.is/9.9.9.9?lang=zh-CN&fields=success,ip,country,country_code,region,city')
-        self.assertEqual(run.call_args.kwargs['timeout'], 6)
-        self.assertEqual(command[command.index('--max-filesize') + 1], '16384')
-        self.assertEqual(command[command.index('--proxy') + 1], '')
-        self.assertIn('-q', command)
-        self.assertNotIn('-k', command)
-        self.assertNotIn('-L', command)
-        self.assertEqual(result['city'], '波特兰')
+        urls = sorted(call.args[0][-1] for call in run.call_args_list)
+        self.assertEqual(urls, ['https://ipinfo.io/9.9.9.9/json',
+                                'https://ipwho.is/9.9.9.9?lang=zh-CN&fields=success,ip,country,country_code,region,city,latitude,longitude'])
+        for call in run.call_args_list:
+            command = call.args[0]
+            self.assertEqual(call.kwargs['timeout'], 6)
+            self.assertEqual(command[command.index('--max-filesize') + 1], '16384')
+            self.assertEqual(command[command.index('--proxy') + 1], '')
+            self.assertIn('-q', command)
+            self.assertNotIn('-k', command)
+            self.assertNotIn('-L', command)
+        self.assertEqual((result['region'], result['city'], result['source']), ('俄勒冈州', '波特兰', 'ipinfo.io'))
+
+    def test_ipinfo_location_wins_when_providers_disagree(self):
+        # 托管 IP：ipwho.is 按注册公司地址给出纽约州布法罗，ipinfo.io 测得机房在西雅图。
+        seattle = self.ipinfo(region='Washington', city='Seattle', loc='47.6062,-122.3321')
+        buffalo = self.ipwho(region='纽约州', city='布法罗', latitude=42.8864, longitude=-78.8784)
+        with self.providers(seattle, buffalo):
+            result = b.fetch_exit_location(self.address)
+        self.assertEqual((result['country'], result['country_code'], result['region'], result['city']),
+                         ('美国', 'US', '华盛顿州', '西雅图'))
+        self.assertEqual(result['source'], 'ipinfo.io')
+
+    def test_untranslated_names_stay_in_english(self):
+        with self.providers(self.ipinfo(region='Some Region', city='Smallville', loc='10,10'), None):
+            result = b.fetch_exit_location(self.address)
+        self.assertEqual((result['country'], result['region'], result['city']), ('', 'Some Region', 'Smallville'))
+
+    def test_falls_back_to_ipwho_when_ipinfo_unavailable(self):
+        with self.providers(None, self.ipwho()):
+            result = b.fetch_exit_location(self.address)
+        self.assertEqual((result['city'], result['source']), ('波特兰', 'ipwho.is'))
+        with self.providers(None, None), self.assertRaises(ValueError):
+            b.fetch_exit_location(self.address)
+
+    def test_old_cache_version_is_discarded_and_source_is_kept(self):
+        b.put_json(self.data / b.EXIT_LOCATION_CACHE_FILE, {'version': 1, 'entries': {
+            self.address: {'location': self.location(), 'attempted_at': time.time() - 3600}}})
+        self.assertEqual(b.read_exit_locations(), {})
+        with patch.object(b, 'fetch_exit_location', side_effect=lambda _: {**self.location(), 'source': 'ipinfo.io'}):
+            b.exit_location(self.address)
+        self.assertEqual(b.exit_location(self.address)['location']['source'], 'ipinfo.io')
 
     def test_response_validation_rejects_wrong_ip_controls_and_oversize(self):
         valid = {**self.location(), 'success': True}
@@ -167,7 +215,7 @@ class ExitLocationTests(unittest.TestCase):
             location = {**self.location(), 'ip': address, 'extra': 'do not retain'}
             entries[address] = {'location': location, 'attempted_at': time.time() - 1000 + index,
                                 'secret': 'do not retain'}
-        b.put_json(self.data / b.EXIT_LOCATION_CACHE_FILE, {'version': 1, 'entries': entries})
+        b.put_json(self.data / b.EXIT_LOCATION_CACHE_FILE, {'version': b.EXIT_LOCATION_CACHE_VERSION, 'entries': entries})
         with patch.object(b, 'fetch_exit_location', side_effect=lambda _: self.location()):
             b.exit_location(self.address)
         raw = (self.data / b.EXIT_LOCATION_CACHE_FILE).read_text()

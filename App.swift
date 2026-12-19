@@ -231,7 +231,8 @@ struct ExitLocation: Decodable {
     }
 
     var help: String {
-        var value = "IP 归属地由 ipwho.is 提供，可能与实际机房位置不同。只查询实测出口 IP，不发送代理账号或密码。"
+        let provider = source.isEmpty ? "ipinfo.io / ipwho.is" : source
+        var value = "IP 归属地由 \(provider) 提供，以 ipinfo.io 的机房定位为准，可能与实际位置略有偏差。只查询实测出口 IP，不发送代理账号或密码。"
         if status == "stale" { value += " 当前为历史缓存，暂未能更新。" }
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]

@@ -47,7 +47,7 @@ Many services judge account risk by IP address, and switching IPs too often can 
 **Hassle-free**
 - Takes over system traffic and DNS only while connected, and fully restores them afterwards. Permanent system proxy and DNS settings are never changed.
 - If a switch fails, the last working configuration is restored automatically.
-- Built-in update check: download, verify and replace the app in one click.
+- Built-in update check (one-click manual check in the toolbar, linked to GitHub Releases): download, verify and replace the app in one click.
 
 ## Requirements
 

@@ -187,6 +187,19 @@ struct UpdateCheckResult: Identifiable {
     let detail: String
 }
 
+/// 更新相关弹窗只用一个 alert 修饰符呈现：同一视图上叠加两个 alert(item:) 时，SwiftUI 只会显示外层那个，
+/// 0.3.19–0.3.20 因此吞掉了「发现新版本」弹窗。
+enum UpdatePrompt: Identifiable {
+    case available(UpdateInfo)
+    case result(UpdateCheckResult)
+    var id: String {
+        switch self {
+        case .available(let info): return "available-" + info.id
+        case .result(let result): return "result-" + result.id.uuidString
+        }
+    }
+}
+
 enum UpdateSource {
     static let releasesPage = URL(string: "https://github.com/zhilideng/static-exit-manager/releases")!
     static var currentVersion: String {
@@ -264,9 +277,8 @@ struct ExitLocation: Decodable {
     /// 当前保存（连接中即正在使用）的静态 IP；用于区分用户改选与刷新回填。
     private var activeProfileID = ""
     @Published var configuredServer = ""
-    @Published var update: UpdateInfo?
+    @Published var updatePrompt: UpdatePrompt?
     @Published var checkingUpdate = false
-    @Published var updateCheckResult: UpdateCheckResult?
     @Published var configuredPort = 0
     @Published var exitIP = ""
     @Published var verifiedAt: Date?
@@ -482,16 +494,16 @@ struct ExitLocation: Decodable {
             let reply = await backendReply(["op": "check_update", "force": manual])
             if manual { checkingUpdate = false }
             if reply["ok"] as? Bool == true, reply["available"] as? Bool == true, let info: UpdateInfo = decode(reply) {
-                update = info
+                updatePrompt = .available(info)
             } else if manual {
                 if reply["ok"] as? Bool == true {
                     let current = reply["current"] as? String ?? UpdateSource.currentVersion
                     let latest = reply["latest"] as? String ?? current
-                    updateCheckResult = UpdateCheckResult(title: "已是最新版本",
-                        detail: "当前版本 v\(current)，GitHub 上的最新发布为 v\(latest)。")
+                    updatePrompt = .result(UpdateCheckResult(title: "已是最新版本",
+                        detail: "当前版本 v\(current)，GitHub 上的最新发布为 v\(latest)。"))
                 } else {
-                    updateCheckResult = UpdateCheckResult(title: "检查更新失败",
-                        detail: reply["error"] as? String ?? "检查更新失败，请稍后重试。")
+                    updatePrompt = .result(UpdateCheckResult(title: "检查更新失败",
+                        detail: reply["error"] as? String ?? "检查更新失败，请稍后重试。"))
                 }
             }
         }
@@ -1098,16 +1110,18 @@ struct ContentView: View {
         .foregroundStyle(Palette.text)
         .frame(minWidth: 1000, minHeight: 720)
         .task { model.load(); model.checkForUpdates(manual: false) }
-        .alert(item: $model.update) { info in
-            Alert(title: Text("发现新版本 v\(info.latest)"),
-                  message: Text(String(info.notes.prefix(600)) + "\n\n更新会先停止当前连接；完成后需在应用中重新安装一次网络服务。"),
-                  primaryButton: .default(Text("立即更新")) { model.installUpdate(info) },
-                  secondaryButton: .cancel(Text("稍后")))
-        }
-        .alert(item: $model.updateCheckResult) { result in
-            Alert(title: Text(result.title), message: Text(result.detail),
-                  primaryButton: .default(Text("好")),
-                  secondaryButton: .default(Text("在 GitHub 查看")) { NSWorkspace.shared.open(UpdateSource.releasesPage) })
+        .alert(item: $model.updatePrompt) { prompt in
+            switch prompt {
+            case .available(let info):
+                return Alert(title: Text("发现新版本 v\(info.latest)"),
+                             message: Text(String(info.notes.prefix(600)) + "\n\n更新会先停止当前连接；完成后需在应用中重新安装一次网络服务。"),
+                             primaryButton: .default(Text("立即更新")) { model.installUpdate(info) },
+                             secondaryButton: .cancel(Text("稍后")))
+            case .result(let result):
+                return Alert(title: Text(result.title), message: Text(result.detail),
+                             primaryButton: .default(Text("好")),
+                             secondaryButton: .default(Text("在 GitHub 查看")) { NSWorkspace.shared.open(UpdateSource.releasesPage) })
+            }
         }
         .onChange(of: scenePhase) { _, phase in if phase == .active { model.refreshServiceStatus() } }
         .onChange(of: model.prewarmKey) { _, _ in model.prewarm() }
